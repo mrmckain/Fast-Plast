@@ -907,6 +907,7 @@ if(-z "Coverage_Analysis/".$name."_problem_regions_plastid_assembly.txt"){
                                 remove_tree("3_Spades_Assembly");
                                 remove_tree("4_Afin_Assembly");
                                 remove_tree("5_Plastome_Finishing");
+                                remove_tree(glob("*_attempt[0-9]*"));
                                 unlink(glob("Coverage_Analysis/*25dump"));
                                 unlink(glob("Coverage_Analysis/mer_counts.jf"));
                                 unlink(glob("*/*bt2"));
@@ -1017,6 +1018,7 @@ else{
 }
 
 my %temp_filtered;
+my @temp_filter_order;	# file order; afin's result depends on contig order, and hash order is random per run
 my $temp_filter_id;
 open my $file_filter, "<", "filtered_spades_contigs.fsa";
 open my $out_filter, ">", "temp_filtered_spades_contigs.fsa";
@@ -1024,6 +1026,8 @@ while(<$file_filter>){
 	chomp;
 	if(/>/){
 		$temp_filter_id=$_;
+		push @temp_filter_order, $temp_filter_id unless exists $temp_filtered{$temp_filter_id};
+		$temp_filtered{$temp_filter_id} //= "";
 	}
 	else{
 		$temp_filtered{$temp_filter_id}.=$_;
@@ -1039,7 +1043,7 @@ for my $base (@bases){
 	}
 }
 
-for my $temp_seq (keys %temp_filtered){
+for my $temp_seq (@temp_filter_order){
 	my %temprepeats=%repeats;
 	for my $re (keys %repeats){
 	
@@ -1067,8 +1071,48 @@ for my $temp_seq (keys %temp_filtered){
 }
 rename("temp_filtered_spades_contigs.fsa", "filtered_spades_contigs.fsa");
 
-
+########## Assembly attempts ##########
+# afin's result depends on the order of its input contigs. Attempt 1 uses them
+# in file order, so a run is reproducible. If that does not give one oriented,
+# gap-free plastome, the same contigs are tried again rotated so that a
+# different contig leads each time (at most 5 attempts). Failed attempts are
+# kept in <folder>_attempt<N>; their summary lines are left out.
 my $current_afin;
+my $attempt_run_dir = abs_path("..");
+my @attempt_contigs;
+{
+	open my $ac, "<", "filtered_spades_contigs.fsa";
+	while(<$ac>){
+		chomp;
+		if(/^>/){ push @attempt_contigs, [$_, ""]; }
+		elsif(@attempt_contigs){ $attempt_contigs[-1][1] .= $_; }
+	}
+	close $ac;
+}
+my $max_attempts = @attempt_contigs > 5 ? 5 : scalar(@attempt_contigs);
+$max_attempts = 1 if $max_attempts < 1;
+my $real_summary = $SUMMARY;
+my %attempt_result;	# attempt number -> {ok, err, n, summary, afin}
+my $kept_attempt;
+for my $attempt (1..$max_attempts){
+	chdir($attempt_run_dir);
+	if($attempt > 1){
+		stash_attempt($attempt-1);
+		mkdir("4_Afin_Assembly");
+		my @rotated = (@attempt_contigs[$attempt-1..$#attempt_contigs], @attempt_contigs[0..$attempt-2]);
+		open my $ro, ">", "4_Afin_Assembly/filtered_spades_contigs.fsa";
+		print $ro "$_->[0]\n$_->[1]\n" for @rotated;
+		close $ro;
+		$current_runtime = localtime();
+		print $LOGFILE "$current_runtime\tAssembly attempt $attempt of $max_attempts: contigs rotated so that " . substr($rotated[0][0],1) . " leads.\n";
+	}
+	chdir("$attempt_run_dir/4_Afin_Assembly");
+	my $summary_buffer = "";
+	open my $attempt_summary, ">", \$summary_buffer;
+	$SUMMARY = $attempt_summary;
+	$current_afin = undef;
+
+	my $attempt_ok = eval {
 my $extension = int($maxsize*0.75);
 my ($total_afin_contigs, $max_afin, $min_afin) = &run_afin(10,100,20,2,"filtered_spades_contigs.fsa",$extension);
 print $LOGFILE "\t\t\t\tAfter afin, there are $total_afin_contigs contigs with a maximum size of $max_afin and a minimum size of $min_afin.\n";
@@ -1269,8 +1313,49 @@ if(!-d "Final_Assembly"){
 				die "Fast-Plast: could not orient the plastome (no detectable IR, or an assembly issue). Best contigs are in Final_Assembly/. See the run log for details.\n";
 	}
 }
+		1;
+	};	# end of eval (one assembly attempt)
+	my $attempt_err = $@;
+	chdir($attempt_run_dir);
+	$SUMMARY = $real_summary;
+	close $attempt_summary;
+	my $full = "Final_Assembly/${name}_FULLCP.fsa";
+	my $n_bases = -s $full ? count_n_bases($full) : undef;
+	$attempt_result{$attempt} = { ok => $attempt_ok, err => $attempt_err, n => $n_bases, summary => $summary_buffer, afin => $current_afin };
+	if($attempt_ok && defined $n_bases && $n_bases == 0){
+		$kept_attempt = $attempt;
+		last;
+	}
+	my $why = !$attempt_ok ? "failed: " . ($attempt_err =~ s/^Fast-Plast: //r =~ s/\s+\z//r)
+	        : defined $n_bases ? "gave a plastome with $n_bases N base(s)"
+	        : "gave no oriented plastome";
+	$current_runtime = localtime();
+	print $LOGFILE "$current_runtime\tAssembly attempt $attempt $why" . ($attempt < $max_attempts ? "; trying the next contig order.\n" : ".\n");
+}
+unless($kept_attempt){
+	# No attempt gave a gap-free plastome. Keep the one with the fewest Ns, or
+	# attempt 1 if none oriented, and fail or carry on as that attempt did.
+	my @with_plastome = sort { $attempt_result{$a}{n} <=> $attempt_result{$b}{n} || $a <=> $b }
+	                    grep { $attempt_result{$_}{ok} && defined $attempt_result{$_}{n} } keys %attempt_result;
+	$kept_attempt = @with_plastome ? $with_plastome[0] : 1;
+	my $last_attempt = max_key(\%attempt_result);
+	if($kept_attempt != $last_attempt){
+		stash_attempt($last_attempt);
+		unstash_attempt($kept_attempt);
+	}
+	$current_afin = $attempt_result{$kept_attempt}{afin};
+}
+print $SUMMARY $attempt_result{$kept_attempt}{summary};
+if(scalar(keys %attempt_result) > 1){
+	print $SUMMARY "NOTE - plastome from assembly attempt $kept_attempt of " . scalar(keys %attempt_result) . " (contig order rotated); the other attempts are in the *_attempt<N> folders.\n";
+	print $LOGFILE "\t\t\t\tKeeping assembly attempt $kept_attempt.\n";
+}
+unless($attempt_result{$kept_attempt}{ok}){
+	die $attempt_result{$kept_attempt}{err};
+}
 $current_runtime = localtime();
 print $LOGFILE "$current_runtime\tAssembly finished. Check Final_Assembly directory for chloroplast assembly and accessory files.\n";
+flag_n_bases("Final_Assembly/${name}_FULLCP.fsa") if -s "Final_Assembly/${name}_FULLCP.fsa";
 
 ########## Start Coverage Analysis ##########
 if($coverage_check){
@@ -1342,6 +1427,7 @@ if(-z "Coverage_Analysis/".$name."_problem_regions_plastid_assembly.txt"){
 				remove_tree("3_Spades_Assembly");
 				remove_tree("4_Afin_Assembly");
 				remove_tree("5_Plastome_Finishing");
+				remove_tree(glob("*_attempt[0-9]*"));
 				unlink(glob("Coverage_Analysis/*25dump"));
 				unlink(glob("Coverage_Analysis/mer_counts.jf"));
 				unlink(glob("*/*bt2"));
@@ -1382,6 +1468,7 @@ else{
 		}
 		exit 0;
 	}
+	flag_n_bases("../Final_Assembly_Fixed_Low_Coverage/${name}_FULLCP.fsa");
 	mkdir("../Coverage_Analysis_Reassembly");
 	chdir("../Coverage_Analysis_Reassembly");	
 	my $build_bowtie2_exec = $BOWTIE2 . "-build ../Final_Assembly_Fixed_Low_Coverage/" . $name . "_FULLCP.fsa " . $name . "_bowtie";
@@ -1445,6 +1532,7 @@ else{
 				remove_tree("3_Spades_Assembly");
 				remove_tree("4_Afin_Assembly");
 				remove_tree("5_Plastome_Finishing");
+				remove_tree(glob("*_attempt[0-9]*"));
 				unlink(glob("Coverage_Analysis/*25dump"));
 				unlink(glob("Coverage_Analysis/mer_counts.jf"));
 				unlink(glob("*/*bt2"));
@@ -1586,6 +1674,41 @@ sub count_n_bases {
         while(<$in>){ next if /^>/; $n += tr/Nn//; }
         close $in;
         return $n;
+}
+
+sub stash_attempt {
+        # Move one assembly attempt's folders aside (run from the sample folder).
+        my ($n) = @_;
+        for my $dir ("4_Afin_Assembly", "5_Plastome_Finishing", "Final_Assembly"){
+                rename($dir, "${dir}_attempt$n") if -d $dir;
+        }
+}
+
+sub unstash_attempt {
+        my ($n) = @_;
+        for my $dir ("4_Afin_Assembly", "5_Plastome_Finishing", "Final_Assembly"){
+                rename("${dir}_attempt$n", $dir) if -d "${dir}_attempt$n";
+        }
+}
+
+sub max_key {
+        my ($h) = @_;
+        my ($max) = sort { $b <=> $a } keys %$h;
+        return $max;
+}
+
+sub flag_n_bases {
+        # Scaffolding gaps can survive into a finished plastome as N runs, and the
+        # coverage check does not report them (no k-mers span an N run). Say so in
+        # the log, the summary, and on STDERR so a gapped plastome is not taken as complete.
+        my ($fasta) = @_;
+        my $n = count_n_bases($fasta);
+        return unless $n;
+        my $runs = count_n_runs($fasta);
+        my $msg = "WARNING - $fasta contains $n N base(s) in $runs gap(s); this plastome is not gap-free.";
+        print $LOGFILE "\t\t\t\t$msg\n";
+        print $SUMMARY "$msg\n";
+        warn "Fast-Plast: $msg\n";
 }
 
 ##########
