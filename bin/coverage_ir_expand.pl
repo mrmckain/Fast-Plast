@@ -13,8 +13,12 @@ use warnings;
 # once. Such a contig has no inverted repeat, and sequence_based_ir_id.pl
 # cannot find an IR in it. The reads still show the IR: its k-mers are covered
 # by reads from both copies, about twice the single-copy depth. This script
-#   1. finds the IR as the longest stretch at >= $IR_RATIO x the median k-mer
-#      coverage, bridging dips of up to $MAX_DIP windows (length $MIN_IR..$MAX_IR);
+#   1. finds the IR: from the contig's own ends when they run on into the other
+#      IR copy (each end is then the reverse complement of one end of the IR,
+#      >= $MIN_SELF bp), otherwise as the longest stretch at >= $IR_RATIO x the
+#      median k-mer coverage, bridging dips of up to $MAX_DIP windows (length
+#      $MIN_IR..$MAX_IR). Coverage alone misplaces the IR when part of it is
+#      poorly covered (AT-rich IR sequence in a library with GC bias);
 #   2. stops (exit 2) if the contig already holds a second, inverted copy of it;
 #   3. trims overhangs: a contig end that continued into the other IR copy is
 #      the reverse complement of part of the IR (>= $MIN_OVH bp, found inside
@@ -33,6 +37,7 @@ my $IR_RATIO     = 1.6;
 my $MIN_IR       = 8000;
 my $MAX_IR       = 50000;
 my $MIN_OVH      = 25;
+my $MIN_SELF     = 200;    # contig-end overhang long enough to place an IR end by sequence alone
 my $SEARCH       = 2500;   # +/- bases around the coverage step searched for the exact IR end
 my $MIN_JUNCTION = 3;
 
@@ -101,12 +106,49 @@ for my $i (0 .. $#hi){
 }
 my ($bs, $be) = (-1, -1);
 for my $r (@runs){ ($bs, $be) = @$r if $bs < 0 || $r->[1] - $r->[0] > $be - $bs; }
-stop(sprintf("no stretch at >= %.1fx the median k-mer coverage (%d)", $IR_RATIO, $M)) if $bs < 0;
-my ($s0, $e0) = ($bs * $WIN, ($be + 1) * $WIN);
+
+# ---- 1b. IR ends from the contig's own ends ---------------------------------
+# A contig end that ran on into the other IR copy is the reverse complement of
+# one end of the IR, so it places that IR end without any coverage signal:
+#   start of contig = revcomp(first bases of the IR)  -> IR start
+#   end of contig   = revcomp(last bases of the IR)   -> IR end
+# Walk in from the end in $CHUNK bp steps while the chunk's reverse complement
+# is found elsewhere in the contig; the innermost matching chunk marks the IR end.
+my $CHUNK = 100;
+sub self_overhang {
+	my ($from_end) = @_;
+	my ($ov, $where, $miss) = (0, -1, 0);
+	for(my $p = 0; $p + $CHUNK <= $L / 3; $p += $CHUNK){
+		my $at = $from_end ? $L - $p - $CHUNK : $p;
+		my $q = index($C, rc(substr($C, $at, $CHUNK)));
+		# not the chunk itself (a hairpin), and on the far side of it
+		my $ok = $q >= 0 && ($from_end ? $q + $CHUNK <= $at : $q >= $at + $CHUNK);
+		if($ok){ $ov = $p + $CHUNK; $where = $q; $miss = 0; }
+		else{ last if ++$miss >= 2; }
+	}
+	return ($ov, $where);
+}
+my ($sov1, $sq1) = self_overhang(0);
+my ($sov2, $sq2) = self_overhang(1);
+my ($s0, $e0);
+my @placed;
+if($sov1 >= $MIN_SELF){ $s0 = $sq1; push @placed, "start"; }
+if($sov2 >= $MIN_SELF){ $e0 = $sq2 + $CHUNK; push @placed, "end"; }
+unless(defined $s0 && defined $e0){
+	stop(sprintf("no stretch at >= %.1fx the median k-mer coverage (%d)", $IR_RATIO, $M)) if $bs < 0;
+	$s0 = $bs * $WIN unless defined $s0;
+	$e0 = ($be + 1) * $WIN unless defined $e0;
+}
 $e0 = $L if $e0 > $L;
+stop("IR ends out of order (start $s0, end $e0)") unless $s0 < $e0;
 my $irlen0 = $e0 - $s0;
-stop("high-coverage stretch is $irlen0 bp, not IR-sized ($MIN_IR-$MAX_IR)") if $irlen0 < $MIN_IR || $irlen0 > $MAX_IR;
-my $ratio = median(@w[$bs .. $be]) / $M;
+stop((@placed ? "IR stretch" : "high-coverage stretch") . " is $irlen0 bp, not IR-sized ($MIN_IR-$MAX_IR)") if $irlen0 < $MIN_IR || $irlen0 > $MAX_IR;
+my $placed_by = @placed == 2 ? "IR placed from both contig ends" : @placed ? "IR $placed[0] placed from the contig end, the other end from coverage" : "IR placed from coverage";
+my $ratio;
+{
+	my ($w1, $w2) = (int($s0 / $WIN), int(($e0 - 1) / $WIN)); $w2 = $#w if $w2 > $#w;
+	$ratio = median(@w[$w1 .. $w2]) / $M;
+}
 
 # ---- 2. already two copies? ------------------------------------------------
 {
@@ -122,7 +164,6 @@ my $ratio = median(@w[$bs .. $be]) / $M;
 # afin error in the overhang) is tolerated, two in a row end the overhang. An
 # exact prefix match stopped at the first difference and left IR sequence at
 # the contig end, which then gave a false junction inside the IR.
-my $CHUNK = 100;
 my $irzone = substr($C, ($s0 > $SEARCH ? $s0 - $SEARCH : 0), $irlen0 + 2 * $SEARCH);
 sub overhang {
 	my ($from_end) = @_;
@@ -156,8 +197,12 @@ my $Lt = length $Ct;
 # therefore searched jointly over a trim of the contig tip (0..$MAX_TRIM) and
 # the IR boundary position; the smallest trim whose junction support is at
 # least half the best is taken. Support must reach $MIN_JUNCTION reads and
-# $MIN_JUNCTION_FRAC of the median single-copy k-mer count, and the best
-# boundary must be clear of the runner-up.
+# $MIN_JUNCTION_FRAC of the single-copy k-mer count, and the best boundary
+# must be clear of the runner-up. The single-copy count is the median of the
+# whole contig or, when lower, of the $LOCAL bp of single-copy sequence that
+# the junction adjoins: where reads were recruited with a distant reference,
+# a poorly conserved contig end is covered well below the contig median, and
+# its junction cannot be expected to do better than the sequence beside it.
 my $MAX_TRIM = 300;
 my $MIN_JUNCTION_FRAC = 0.2;
 sub best_junction {
@@ -180,7 +225,16 @@ sub best_junction {
 	}
 	return ();
 }
-my $need = $MIN_JUNCTION; $need = int($MIN_JUNCTION_FRAC * $M) if $MIN_JUNCTION_FRAC * $M > $need;
+my $LOCAL = 500;
+sub need_at {
+	my ($from) = @_;                 # start of the $LOCAL bp of single-copy sequence in $Ct
+	$from = 0 if $from < 0;
+	my $to = $from + $LOCAL - $K; $to = $Lt - $K if $to > $Lt - $K;
+	my $depth = $M;
+	if($to > $from){ my $m = median(map { sup(substr($Ct, $_, $K)) } $from .. $to); $depth = $m if $m < $depth; }
+	my $need = int($MIN_JUNCTION_FRAC * $depth);
+	return $need > $MIN_JUNCTION ? $need : $MIN_JUNCTION;
+}
 my $lo_e = $e1 - $SEARCH; $lo_e = 16 if $lo_e < 16;
 my $hi_e = $e1 + $SEARCH; $hi_e = $Lt - $MAX_TRIM - 15 if $hi_e > $Lt - $MAX_TRIM - 15;
 my ($te, $e, $se, $se2) = best_junction(sub { my ($t, $p) = @_; return substr($Ct, $Lt - $t - 15, 15) . rc(substr($Ct, $p - 16, 16)); }, $lo_e, $hi_e);
@@ -189,8 +243,9 @@ my $hi_s = $s1 + $SEARCH; $hi_s = $Lt - 16 if $hi_s > $Lt - 16;
 my ($ts, $s, $ss, $ss2) = best_junction(sub { my ($t, $p) = @_; return rc(substr($Ct, $p, 16)) . substr($Ct, $t, 15); }, $lo_s, $hi_s);
 stop("no read support for the junction second single-copy region -> second IR copy") unless defined $e;
 stop("no read support for the junction second IR copy -> first single-copy region") unless defined $s;
-stop("junction second single-copy region -> second IR copy has $se reads (need $need)") if $se < $need;
-stop("junction second IR copy -> first single-copy region has $ss reads (need $need)") if $ss < $need;
+my ($need_e, $need_s) = (need_at($Lt - $te - $LOCAL), need_at($ts));
+stop("junction second single-copy region -> second IR copy has $se reads (need $need_e)") if $se < $need_e;
+stop("junction second IR copy -> first single-copy region has $ss reads (need $need_s)") if $ss < $need_s;
 stop("IR end ambiguous (junction support $se vs $se2)") if $se2 >= $se / 2;
 stop("IR start ambiguous (junction support $ss vs $ss2)") if $ss2 >= $ss / 2;
 stop("IR ends out of order (start $s, end $e)") unless $s < $e;
@@ -225,7 +280,7 @@ open my $o, ">", $out or die "ERROR: cannot write $out: $!\n";
 print $o ">$ids[0]_IR_rebuilt\n";
 for(my $i = 0; $i < length $new; $i += 80){ print $o substr($new, $i, 80), "\n"; }
 close $o;
-printf $rep "APPLIED\tcontig %d bp; IR %d-%d of the trimmed contig (%d bp, %.2fx median k-mer coverage %d); overhangs removed %d + %d bp, tips trimmed %d (start) + %d (end) bp; junction reads %d (end) %d (start); SC1 %d bp, SC2 %d bp; rebuilt %d bp\n",
+printf $rep "APPLIED\tcontig %d bp; IR %d-%d of the trimmed contig (%d bp, %.2fx median k-mer coverage %d; $placed_by); overhangs removed %d + %d bp, tips trimmed %d (start) + %d (end) bp; junction reads %d (end) %d (start); SC1 %d bp, SC2 %d bp; rebuilt %d bp\n",
 	$L, $s + 1, $e, $irlen, $ratio, $M, $ov1, $ov2, $ts, $te, $se, $ss, $s, $Lt - $e, length $new;
 close $rep;
 printf STDERR "coverage_ir_expand.pl: IR %d bp (%.2fx coverage), rebuilt %d bp\n", $irlen, $ratio, length $new;

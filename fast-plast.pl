@@ -140,7 +140,9 @@ my $subsample;
 # ones produce coverage-driven artifacts. 0 disables the cap.
 my $target_depth = 300;
 my $cov_only;
-my $min_region_length = 10000;
+my $min_region_length;          # default 10000, set after option parsing
+my $min_gene_recovery = 75;
+my $gene_recovery_hint_given;   # the summary hint about --min_gene_recovery is written once per run
 # Minimum read length after trimming. Left undefined here; once the read length
 # has been sampled it defaults to 140 for reads >= 150 bp and to 90% of the
 # read length otherwise (a flat 140 silently discarded every read from 75/100 bp
@@ -156,7 +158,16 @@ my $spades_only_assembler;
 # Optional user-supplied reference plastome for RagTag scaffolding. Overrides
 # the automatic best-match selection from the bundled GenBank plastomes.
 my $scaffold_reference = $ENV{'FP_REFERENCE'};
-GetOptions('help|?' => \$help,'version' => \$version, "1=s" => \$paired_end1, "2=s" => \$paired_end2, "single=s" => \$single_end, "bowtie_index=s" => \$bowtie_index, "user_bowtie=s" => \$user_bowtie, "name=s" => \$name, "clean=s" => \$clean, 'coverage_analysis' => \$coverage_check, 'skip=s' => \$skip, 'posgenes|positional_genes=s' => \$posgenes, "threads=i" => \$threads, "min_coverage=i" => \$min_coverage, "adapters=s" => \$adapters, "subsample=i" => \$subsample, "target_depth=i" => \$target_depth, "only_coverage=s" => \$cov_only, "min_region_length=i" => \$min_region_length, "min_length_trim=i" => \$min_length_trim, "min_filter_spades=i" => \$min_filter_spades, "spades_only_assembler" => \$spades_only_assembler, "scaffold_reference=s" => \$scaffold_reference)  or pod2usage( { -message => "ERROR: Invalid parameter." } );
+my $no_ir;
+my $no_rescue;
+# Longest inverted repeat a plastome may hold and still be finished as IR-less
+# when --no_ir was not given (clover plastomes hold inverted repeats of 2-3 kb).
+my $IRLESS_MAX_IR = 5000;
+GetOptions('help|?' => \$help,'version' => \$version, "1=s" => \$paired_end1, "2=s" => \$paired_end2, "single=s" => \$single_end, "bowtie_index=s" => \$bowtie_index, "user_bowtie=s" => \$user_bowtie, "name=s" => \$name, "clean=s" => \$clean, 'coverage_analysis' => \$coverage_check, 'skip=s' => \$skip, 'posgenes|positional_genes=s' => \$posgenes, "threads=i" => \$threads, "min_coverage=i" => \$min_coverage, "adapters=s" => \$adapters, "subsample=i" => \$subsample, "target_depth=i" => \$target_depth, "only_coverage=s" => \$cov_only, "min_region_length=i" => \$min_region_length, "min_gene_recovery=f" => \$min_gene_recovery, "min_length_trim=i" => \$min_length_trim, "min_filter_spades=i" => \$min_filter_spades, "spades_only_assembler" => \$spades_only_assembler, "scaffold_reference=s" => \$scaffold_reference, "no_ir|irless" => \$no_ir, "no_rescue" => \$no_rescue)  or pod2usage( { -message => "ERROR: Invalid parameter." } );
+# Whether the user set --min_region_length: if not, orientation may retry with a
+# shorter minimum when no LSC/IR/SSC split is found (see orientate_plastome).
+my $min_region_given = defined $min_region_length ? 1 : 0;
+$min_region_length = 10000 unless $min_region_given;
 # Resolve the scaffold reference to an absolute path now, before any chdir,
 # so the scaffolding step (which runs several directories deep) can find it.
 $scaffold_reference = File::Spec->rel2abs($scaffold_reference) if $scaffold_reference;
@@ -907,6 +918,7 @@ if(-z "Coverage_Analysis/".$name."_problem_regions_plastid_assembly.txt"){
                                 remove_tree("3_Spades_Assembly");
                                 remove_tree("4_Afin_Assembly");
                                 remove_tree("5_Plastome_Finishing");
+                                remove_tree(glob("*_attempt[0-9]*"));
                                 unlink(glob("Coverage_Analysis/*25dump"));
                                 unlink(glob("Coverage_Analysis/mer_counts.jf"));
                                 unlink(glob("*/*bt2"));
@@ -959,6 +971,15 @@ if (-s "map_hits.fq"){
 	chomp($se_size);
 	$se_size=$se_size/4;
 	print $SUMMARY "Total Non-concordantly Mapped Reads:\t$se_size\n";
+}
+# Pairs that bowtie2 did not report as concordant but that have a mate on the
+# reference (see rescue_mates) join the mapped pairs.
+unless($no_rescue){
+	my ($half, $disc) = &rescue_mates("$name.sam", "map_pair_hits.1.fq", "map_pair_hits.2.fq");
+	if($half + $disc){
+		print $LOGFILE "\t\t\t\tAdded $half read pairs with one mate mapped and $disc pairs mapped but not concordantly to the mapped pairs (--no_rescue to leave them out).\n";
+		print $SUMMARY "Total Rescued Read Pairs (one mate mapped / not concordant):\t" . ($half + $disc) . " ($half / $disc)\n";
+	}
 }
 chdir("../");
 
@@ -1017,6 +1038,7 @@ else{
 }
 
 my %temp_filtered;
+my @temp_filter_order;	# file order; afin's result depends on contig order, and hash order is random per run
 my $temp_filter_id;
 open my $file_filter, "<", "filtered_spades_contigs.fsa";
 open my $out_filter, ">", "temp_filtered_spades_contigs.fsa";
@@ -1024,6 +1046,8 @@ while(<$file_filter>){
 	chomp;
 	if(/>/){
 		$temp_filter_id=$_;
+		push @temp_filter_order, $temp_filter_id unless exists $temp_filtered{$temp_filter_id};
+		$temp_filtered{$temp_filter_id} //= "";
 	}
 	else{
 		$temp_filtered{$temp_filter_id}.=$_;
@@ -1039,7 +1063,7 @@ for my $base (@bases){
 	}
 }
 
-for my $temp_seq (keys %temp_filtered){
+for my $temp_seq (@temp_filter_order){
 	my %temprepeats=%repeats;
 	for my $re (keys %repeats){
 	
@@ -1067,8 +1091,63 @@ for my $temp_seq (keys %temp_filtered){
 }
 rename("temp_filtered_spades_contigs.fsa", "filtered_spades_contigs.fsa");
 
-
+########## Assembly attempts ##########
+# afin's result depends on the order of its input contigs. Attempt 1 uses them
+# in file order, so a run is reproducible. If that does not give one oriented,
+# gap-free plastome, the same contigs are tried again rotated so that a
+# different contig leads each time (at most 5 attempts). Failed attempts are
+# kept in <folder>_attempt<N>; their summary lines are left out.
 my $current_afin;
+my $attempt_run_dir = abs_path("..");
+my @attempt_contigs;
+{
+	open my $ac, "<", "filtered_spades_contigs.fsa";
+	while(<$ac>){
+		chomp;
+		if(/^>/){ push @attempt_contigs, [$_, ""]; }
+		elsif(@attempt_contigs){ $attempt_contigs[-1][1] .= $_; }
+	}
+	close $ac;
+}
+my $max_attempts = @attempt_contigs > 5 ? 5 : scalar(@attempt_contigs);
+$max_attempts = 1 if $max_attempts < 1;
+my $real_summary = $SUMMARY;
+my %attempt_result;	# attempt number -> {ok, err, n, summary, afin}
+my $kept_attempt;
+# --no_ir: the plastome is first built from the SPAdes contigs alone (see
+# close_irless_plastome). Clover plastomes hold repeats that afin cannot leave
+# and contigs that RagTag cannot order, while their SPAdes graph is small and
+# clean. afin and scaffolding are run only if that does not give a circle.
+my $irless_done = 0;
+if($no_ir){
+	$current_runtime = localtime();
+	print $LOGFILE "$current_runtime\t--no_ir: building the plastome from the SPAdes contigs.\n";
+	$irless_done = &close_irless_plastome(undef, "../Final_Assembly/", 1, 1);
+	chdir($attempt_run_dir);
+	unless($irless_done){
+		print $LOGFILE "\t\t\t\tThe SPAdes contigs alone did not give a closed plastome; continuing with afin.\n";
+		chdir("4_Afin_Assembly");
+	}
+}
+for my $attempt ($irless_done ? () : (1..$max_attempts)){
+	chdir($attempt_run_dir);
+	if($attempt > 1){
+		stash_attempt($attempt-1);
+		mkdir("4_Afin_Assembly");
+		my @rotated = (@attempt_contigs[$attempt-1..$#attempt_contigs], @attempt_contigs[0..$attempt-2]);
+		open my $ro, ">", "4_Afin_Assembly/filtered_spades_contigs.fsa";
+		print $ro "$_->[0]\n$_->[1]\n" for @rotated;
+		close $ro;
+		$current_runtime = localtime();
+		print $LOGFILE "$current_runtime\tAssembly attempt $attempt of $max_attempts: contigs rotated so that " . substr($rotated[0][0],1) . " leads.\n";
+	}
+	chdir("$attempt_run_dir/4_Afin_Assembly");
+	my $summary_buffer = "";
+	open my $attempt_summary, ">", \$summary_buffer;
+	$SUMMARY = $attempt_summary;
+	$current_afin = undef;
+
+	my $attempt_ok = eval {
 my $extension = int($maxsize*0.75);
 my ($total_afin_contigs, $max_afin, $min_afin) = &run_afin(10,100,20,2,"filtered_spades_contigs.fsa",$extension);
 print $LOGFILE "\t\t\t\tAfter afin, there are $total_afin_contigs contigs with a maximum size of $max_afin and a minimum size of $min_afin.\n";
@@ -1227,15 +1306,28 @@ print $LOGFILE "$current_runtime\tStarting plastome finishing.\n\t\t\t\tUsing $p
 mkdir("5_Plastome_Finishing");
 chdir("5_Plastome_Finishing");
 
-&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/"); 
-# Fallback only: if orientation found no IR and the assembly is one contig, it may
-# carry a single IR copy (see rebuild_single_ir_copy); rebuild the second copy
-# and orient again. Assemblies that orient as they are never reach this.
-unless(-s "../Final_Assembly/${name}_FULLCP.fsa"){
-	chdir("../4_Afin_Assembly");
-	my $rebuilt = &rebuild_single_ir_copy($current_afin);
-	chdir("../5_Plastome_Finishing");
-	&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/") if $rebuilt;
+if($no_ir){
+	# --no_ir: the plastome has no inverted repeat, so there are no LSC/IR/SSC
+	# regions to find. Close the contig into a circle and start it at trnH-GUG.
+	&close_irless_plastome("../4_Afin_Assembly/".$current_afin, "../Final_Assembly/", 1);
+}
+else{
+	&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/"); 
+	# Fallback only: if orientation found no IR and the assembly is one contig, it may
+	# carry a single IR copy (see rebuild_single_ir_copy); rebuild the second copy
+	# and orient again. Assemblies that orient as they are never reach this.
+	unless(-s "../Final_Assembly/${name}_FULLCP.fsa"){
+		chdir("../4_Afin_Assembly");
+		my $rebuilt = &rebuild_single_ir_copy($current_afin);
+		chdir("../5_Plastome_Finishing");
+		&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/") if $rebuilt;
+	}
+	# Last fallback: one contig with no IR at all may be a plastome that has none
+	# (clovers and other IR-lacking legumes, conifers). It is accepted only if the
+	# contig closes on itself and holds no long inverted repeat.
+	unless(-s "../Final_Assembly/${name}_FULLCP.fsa"){
+		&close_irless_plastome("../4_Afin_Assembly/".$current_afin, "../Final_Assembly/", 0);
+	}
 }
 chdir("../");
 
@@ -1258,19 +1350,62 @@ if(!-d "Final_Assembly"){
 		my $temppwd = `pwd`;
                 chomp($temppwd);
                 $temppwd .= "/Final_Assembly/". $current_afin;
-                print $LOGFILE "\t\t\t\tCould not properly orientate the plastome. Either your plastome does not have an IR or there was an issue with the assembly. Best contigs are in $temppwd\. A list of genes in each contig can be found in \"Chloroplast_gene_composition_of_final_contigs.txt\"\.\n";
-				die "Fast-Plast: could not orient the plastome (no detectable IR, or an assembly issue). Best contigs are in Final_Assembly/. See the run log for details.\n";
+                print $LOGFILE "\t\t\t\tCould not properly orientate the plastome. No inverted repeat was found and the contig could not be closed into a circle either (see above), or there was an issue with the assembly. Best contigs are in $temppwd\. A list of genes in each contig can be found in \"Chloroplast_gene_composition_of_final_contigs.txt\"\.\n";
+				die "Fast-Plast: could not orient the plastome (no detectable IR and the contig does not close into a circle, or an assembly issue). Best contigs are in Final_Assembly/. See the run log for details.\n";
 	}
 	if( -e "4_Afin_Assembly/Chloroplast_gene_composition_of_afin_contigs_nested_removed.txt"){
                 my $temppwd = `pwd`;
                 chomp($temppwd);
                 $temppwd .= "/Final_Assembly/". $current_afin;
-                print $LOGFILE "\t\t\t\tCould not properly orientate the plastome. Either your plastome does not have an IR or there was an issue with the assembly. Best contigs are in $temppwd\. A list of genes in each contig can be found in \"Chloroplast_gene_composition_of_final_contigs.txt\"\.\n";
-				die "Fast-Plast: could not orient the plastome (no detectable IR, or an assembly issue). Best contigs are in Final_Assembly/. See the run log for details.\n";
+                print $LOGFILE "\t\t\t\tCould not properly orientate the plastome. No inverted repeat was found and the contig could not be closed into a circle either (see above), or there was an issue with the assembly. Best contigs are in $temppwd\. A list of genes in each contig can be found in \"Chloroplast_gene_composition_of_final_contigs.txt\"\.\n";
+				die "Fast-Plast: could not orient the plastome (no detectable IR and the contig does not close into a circle, or an assembly issue). Best contigs are in Final_Assembly/. See the run log for details.\n";
 	}
+}
+		1;
+	};	# end of eval (one assembly attempt)
+	my $attempt_err = $@;
+	chdir($attempt_run_dir);
+	$SUMMARY = $real_summary;
+	close $attempt_summary;
+	my $full = "Final_Assembly/${name}_FULLCP.fsa";
+	my $n_bases = -s $full ? count_n_bases($full) : undef;
+	$attempt_result{$attempt} = { ok => $attempt_ok, err => $attempt_err, n => $n_bases, summary => $summary_buffer, afin => $current_afin };
+	if($attempt_ok && defined $n_bases && $n_bases == 0){
+		$kept_attempt = $attempt;
+		last;
+	}
+	my $why = !$attempt_ok ? "failed: " . ($attempt_err =~ s/^Fast-Plast: //r =~ s/\s+\z//r)
+	        : defined $n_bases ? "gave a plastome with $n_bases N base(s)"
+	        : "gave no oriented plastome";
+	$current_runtime = localtime();
+	print $LOGFILE "$current_runtime\tAssembly attempt $attempt $why" . ($attempt < $max_attempts ? "; trying the next contig order.\n" : ".\n");
+}
+unless($irless_done){
+unless($kept_attempt){
+	# No attempt gave a gap-free plastome. Keep the one with the fewest Ns, or
+	# attempt 1 if none oriented, and fail or carry on as that attempt did.
+	my @with_plastome = sort { $attempt_result{$a}{n} <=> $attempt_result{$b}{n} || $a <=> $b }
+	                    grep { $attempt_result{$_}{ok} && defined $attempt_result{$_}{n} } keys %attempt_result;
+	$kept_attempt = @with_plastome ? $with_plastome[0] : 1;
+	my $last_attempt = max_key(\%attempt_result);
+	if($kept_attempt != $last_attempt){
+		stash_attempt($last_attempt);
+		unstash_attempt($kept_attempt);
+	}
+	$current_afin = $attempt_result{$kept_attempt}{afin};
+}
+print $SUMMARY $attempt_result{$kept_attempt}{summary};
+if(scalar(keys %attempt_result) > 1){
+	print $SUMMARY "NOTE - plastome from assembly attempt $kept_attempt of " . scalar(keys %attempt_result) . " (contig order rotated); the other attempts are in the *_attempt<N> folders.\n";
+	print $LOGFILE "\t\t\t\tKeeping assembly attempt $kept_attempt.\n";
+}
+unless($attempt_result{$kept_attempt}{ok}){
+	die $attempt_result{$kept_attempt}{err};
+}
 }
 $current_runtime = localtime();
 print $LOGFILE "$current_runtime\tAssembly finished. Check Final_Assembly directory for chloroplast assembly and accessory files.\n";
+flag_n_bases("Final_Assembly/${name}_FULLCP.fsa") if -s "Final_Assembly/${name}_FULLCP.fsa";
 
 ########## Start Coverage Analysis ##########
 if($coverage_check){
@@ -1342,6 +1477,7 @@ if(-z "Coverage_Analysis/".$name."_problem_regions_plastid_assembly.txt"){
 				remove_tree("3_Spades_Assembly");
 				remove_tree("4_Afin_Assembly");
 				remove_tree("5_Plastome_Finishing");
+				remove_tree(glob("*_attempt[0-9]*"));
 				unlink(glob("Coverage_Analysis/*25dump"));
 				unlink(glob("Coverage_Analysis/mer_counts.jf"));
 				unlink(glob("*/*bt2"));
@@ -1361,9 +1497,15 @@ else{
 	my $lc_remove_contigs = &reassemble_low_coverage("../Final_Assembly/" . $name . "_FULLCP.fsa", "../Coverage_Analysis/".$name."_problem_regions_plastid_assembly.txt");
 	$current_afin=&afin_wrap($lc_remove_contigs);
 
-	&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/"); 
-	if(!-s "../Final_Assembly_Fixed_Low_Coverage/${name}_FULLCP.fsa" && &rebuild_single_ir_copy($current_afin)){
-		&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/");
+	if(-s "../Final_Assembly/${name}_CP_pieces.fsa"){
+		&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/"); 
+		if(!-s "../Final_Assembly_Fixed_Low_Coverage/${name}_FULLCP.fsa" && &rebuild_single_ir_copy($current_afin)){
+			&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/");
+		}
+	}
+	else{
+		# the plastome being repaired was finished without an IR; finish the repair the same way
+		&close_irless_plastome($current_afin, "../Final_Assembly_Fixed_Low_Coverage/", 1);
 	}
 	# The repaired contigs may not orient (e.g. one contig with a single IR copy).
 	# Then there is no new plastome to check: keep the finished one in
@@ -1382,6 +1524,7 @@ else{
 		}
 		exit 0;
 	}
+	flag_n_bases("../Final_Assembly_Fixed_Low_Coverage/${name}_FULLCP.fsa");
 	mkdir("../Coverage_Analysis_Reassembly");
 	chdir("../Coverage_Analysis_Reassembly");	
 	my $build_bowtie2_exec = $BOWTIE2 . "-build ../Final_Assembly_Fixed_Low_Coverage/" . $name . "_FULLCP.fsa " . $name . "_bowtie";
@@ -1445,6 +1588,7 @@ else{
 				remove_tree("3_Spades_Assembly");
 				remove_tree("4_Afin_Assembly");
 				remove_tree("5_Plastome_Finishing");
+				remove_tree(glob("*_attempt[0-9]*"));
 				unlink(glob("Coverage_Analysis/*25dump"));
 				unlink(glob("Coverage_Analysis/mer_counts.jf"));
 				unlink(glob("*/*bt2"));
@@ -1586,6 +1730,41 @@ sub count_n_bases {
         while(<$in>){ next if /^>/; $n += tr/Nn//; }
         close $in;
         return $n;
+}
+
+sub stash_attempt {
+        # Move one assembly attempt's folders aside (run from the sample folder).
+        my ($n) = @_;
+        for my $dir ("4_Afin_Assembly", "5_Plastome_Finishing", "Final_Assembly"){
+                rename($dir, "${dir}_attempt$n") if -d $dir;
+        }
+}
+
+sub unstash_attempt {
+        my ($n) = @_;
+        for my $dir ("4_Afin_Assembly", "5_Plastome_Finishing", "Final_Assembly"){
+                rename("${dir}_attempt$n", $dir) if -d "${dir}_attempt$n";
+        }
+}
+
+sub max_key {
+        my ($h) = @_;
+        my ($max) = sort { $b <=> $a } keys %$h;
+        return $max;
+}
+
+sub flag_n_bases {
+        # Scaffolding gaps can survive into a finished plastome as N runs, and the
+        # coverage check does not report them (no k-mers span an N run). Say so in
+        # the log, the summary, and on STDERR so a gapped plastome is not taken as complete.
+        my ($fasta) = @_;
+        my $n = count_n_bases($fasta);
+        return unless $n;
+        my $runs = count_n_runs($fasta);
+        my $msg = "WARNING - $fasta contains $n N base(s) in $runs gap(s); this plastome is not gap-free.";
+        print $LOGFILE "\t\t\t\t$msg\n";
+        print $SUMMARY "$msg\n";
+        warn "Fast-Plast: $msg\n";
 }
 
 ##########
@@ -1987,6 +2166,51 @@ sub trimmed_read_args {
 	return $args;
 }
 
+# bowtie2 --al-conc keeps only pairs aligned concordantly. Two other kinds of
+# pair are plastid just the same:
+#   - one mate aligned, the other not: the other mate lies in sequence the
+#     reference does not have (an insertion, a divergent spacer, a region
+#     missing from a draft reference);
+#   - both aligned, but not concordantly: the mates fall on different reference
+#     sequences, across the ends of a linear reference, or across a rearrangement.
+# Without them coverage falls to zero within a read length of every place where
+# the sample differs from the reference, and the assembly breaks there no
+# matter how deep the library is. They are appended to the mapped-pair files,
+# so SPAdes, afin and the IR rebuild all see them. Mates are adjacent in the
+# bowtie2 SAM. Returns (pairs with one mate aligned, pairs aligned but not concordant).
+sub rescue_mates {
+	my ($sam, $out1, $out2) = @_;
+	return (0, 0) unless -s $sam;
+	open(my $in, "<", $sam) or return (0, 0);
+	open(my $o1, ">>", $out1) or die "ERROR: cannot write $out1: $!\n";
+	open(my $o2, ">>", $out2) or die "ERROR: cannot write $out2: $!\n";
+	my ($half, $disc) = (0, 0);
+	my @held;                                 # the first mate of a pair being rescued
+	while(<$in>){
+		next if /^\@/;
+		my @f = split /\t/, $_, 12;
+		next unless @f >= 11;
+		my $fl = $f[1];
+		next unless $fl & 1;                    # paired reads only
+		next if $fl & 0x900;                    # secondary / supplementary
+		next if $fl & 2;                        # concordant: already kept by bowtie2
+		next if ($fl & 4) && ($fl & 8);         # neither mate aligned
+		my ($s, $q) = ($f[9], $f[10]);
+		if($fl & 16){ $s = reverse $s; $s =~ tr/ACGTNacgtn/TGCANtgcan/; $q = reverse $q; }
+		my $rec = [$f[0], ($fl & 64) ? 1 : 2, "\@$f[0]\n$s\n+\n$q\n", (($fl & 4) || ($fl & 8)) ? 1 : 0];
+		if(@held && $held[0] eq $rec->[0] && $held[1] != $rec->[1]){
+			my ($r1, $r2) = $held[1] == 1 ? (\@held, $rec) : ($rec, \@held);
+			print $o1 $r1->[2];
+			print $o2 $r2->[2];
+			if($rec->[3]){ $half++; } else{ $disc++; }
+			@held = ();
+		}
+		else{ @held = @$rec; }
+	}
+	close $in; close $o1; close $o2;
+	return ($half, $disc);
+}
+
 sub build_bowtie2_indices {
 
 	my $bowtie_index = $_[0];
@@ -2190,6 +2414,112 @@ sub rebuild_single_ir_copy {
 	}
 	print $LOGFILE "\t\t\t\tSingle-IR-copy rebuild not applied: $note\n";
 	return 0;
+}
+
+##########
+
+# Finish a plastome that has no inverted repeat (clovers and the other
+# IR-lacking legumes, conifers ...). There are no LSC/IR/SSC regions, so
+# orientate_plastome has nothing to work on; bin/irless_closure.pl instead
+# closes the single contig into a circle (its two ends overlap, or a walk
+# through the SPAdes contigs joins them; N gaps are filled the same way) and
+# starts it at the trnH-GUG upstream of psbA. If the contig as assembled does
+# not close, its ends are extended with afin (no fusion) and the test is
+# repeated. $forced is true under
+# --no_ir; otherwise this is the last fallback after orientation has failed,
+# and a circle holding an inverted repeat longer than $IRLESS_MAX_IR is refused
+# (a plastome with an IR that did not orient for some other reason).
+# With $graph (--no_ir, before afin is run at all) there is no contig yet:
+# the circle is built from the SPAdes contigs alone, the single-copy ones in
+# the order the reference gives, joined through the repeats between them. If
+# the SPAdes graph has dead ends the result is a line; afin extends its ends
+# and the closure is tried on that.
+# Called from a directory one level below the run directory. Writes
+# <name>_FULLCP.fsa into $path_to_final and returns 1, or returns 0 and
+# leaves everything as it was.
+sub close_irless_plastome {
+	my ($contigs, $path_to_final, $forced, $graph) = @_;
+	unless($graph || (-s $contigs && &count_contigs($contigs) == 1)){
+		print $LOGFILE "\t\t\t\tNo closure without an IR attempted: the assembly is not a single contig.\n" if $forced;
+		return 0;
+	}
+	my $final_seq = $name . "_FULLCP.fsa";
+	my $rep = $name . "_irless_closure.txt";
+	my $max_ir = $forced ? "" : " max_ir=$IRLESS_MAX_IR";
+	# the SPAdes contigs: the walk across a repeat that afin could not leave
+	my $spades = -s "../3_Spades_Assembly/spades_iter1/contigs.fasta" ? " spades=../3_Spades_Assembly/spades_iter1/contigs.fasta" : "";
+	my $note = "";
+	my $closed = 0;
+	my $extended = 0;
+	my $ref = ($graph && $scaffold_reference && -s $scaffold_reference) ? " ref=\"$scaffold_reference\"" : "";
+	unlink("$final_seq.path.fa");
+	for my $pass (1, 2){
+		my $input = $graph ? "none" : $contigs;
+		my $mode = ($graph && $pass == 1) ? " graph=1$ref" : "";
+		if($pass == 2){
+			# not closed as assembled: let afin extend both ends of the contig
+			# (under $graph, of the line the SPAdes contigs gave, if they gave one)
+			$contigs = "$final_seq.path.fa" if $graph;
+			last unless -s $contigs;
+			my @reads = glob("../2_Bowtie_Mapping/map_*");
+			last unless @reads;
+			my $extension = int($maxsize * 0.75);
+			my $afin_exec = "$AFIN_DIR/afin -c $contigs -r ../2_Bowtie_Mapping/map_* -l 50 -f .1 -d 100 -x $extension -p 15 -i 2 -t $threads -o ${name}_irless --no_fusion";
+			print $LOGFILE "\t\t\t\t" . ($graph ? "Not closed from the SPAdes contigs alone" : "The contig does not close as assembled") . " ($note); extending the contig ends with afin.\n";
+			print $LOGFILE "\t\t\t\tUsing command $afin_exec.\n";
+			run_cmd($afin_exec, "afin (IR-less closure)");
+			$input = $name . "_irless_iter0.fa";
+			last unless -s $input;
+			$extended = 1;
+		}
+		unlink($final_seq);
+		my $cmd = "perl $FPBIN/irless_closure.pl $input $final_seq $rep $name genes=$posgenes$spades$max_ir$mode";
+		print $LOGFILE "\t\t\t\tRunning: $cmd\n";
+		my $rc = system($cmd);
+		$note = "";
+		if(open my $r, "<", $rep){ $note = <$r> // ""; chomp $note; close $r; }
+		$note =~ s/^(NOT_)?APPLIED\t//;
+		if($rc == 0 && -s $final_seq){ $closed = 1; last; }
+		# a circle with a long inverted repeat is not IR-less; extending cannot change that
+		last if $note =~ /inverted repeat of about/;
+	}
+	$current_runtime = localtime();
+	unless($closed){
+		print $LOGFILE "$current_runtime\tPlastome not finished as one without an IR: $note.\n" if $forced || $extended;
+		print $LOGFILE "\t\t\t\tIf this plastome has an inverted repeat, run without --no_ir.\n" if $forced;
+		return 0;
+	}
+	print $LOGFILE "$current_runtime\t" . ($forced ? "--no_ir: plastome" : "No inverted repeat found; plastome") . " finished as a circle without an IR ($note" . ($extended ? "; contig ends extended with afin first" : "") . ").\n";
+	print $SUMMARY "NOTE - plastome finished without an inverted repeat" . ($forced ? " (--no_ir)" : " (no IR found; the contig closes on itself)") . ": $note\n";
+	my ($percent_recovered_genes, $contigs_db_genes) = &cpgene_recovery($final_seq);
+	my %contigs_db_genes = %$contigs_db_genes;
+	$percent_recovered_genes = $percent_recovered_genes * 100;
+	print $LOGFILE "\t\t\t\t$percent_recovered_genes\% of known angiosperm chloroplast genes were recovered in $final_seq.\n";
+	open my $cpcomposition, ">", "Chloroplast_gene_composition_of_final_chloroplast_sequence.txt";
+	for my $contig_name (sort keys %contigs_db_genes){
+		for my $gene_name (sort keys %{$contigs_db_genes{$contig_name}}){
+			print $cpcomposition "$contig_name\t$gene_name\n";
+		}
+	}
+	close($cpcomposition);
+	my $flen = 0;
+	open my $fin, "<", $final_seq;
+	while(<$fin>){ chomp; next if /^>/; $flen += length $_; }
+	close($fin);
+	print $SUMMARY "Total Chloroplast Genome Length:\t$flen\n";
+	my ($longest_ir) = $note =~ /longest inverted repeat (\d+) bp/;
+	if(defined $longest_ir && $longest_ir > $IRLESS_MAX_IR){
+		# only reachable under --no_ir: the fallback refuses such a circle
+		print $SUMMARY "WARNING - --no_ir was given, but the plastome holds an inverted repeat of about $longest_ir bp. It is complete and starts at trnH-GUG, but was not split into LSC, IR and SSC; run without --no_ir for that.\n";
+		print $LOGFILE "\t\t\t\tWARNING - --no_ir was given, but the plastome holds an inverted repeat of about $longest_ir bp; run without --no_ir to have it split into LSC, IR and SSC.\n";
+	}
+	else{
+		print $SUMMARY "Inverted Repeat Size:\t0 (no inverted repeat)\n";
+	}
+	mkdir("$path_to_final");
+	rename($final_seq, $path_to_final.$final_seq);
+	rename("Chloroplast_gene_composition_of_final_chloroplast_sequence.txt", $path_to_final."Chloroplast_gene_composition_of_final_contigs.txt");
+	return 1;
 }
 
 ##########
@@ -2692,7 +3022,35 @@ sub remove_contamination{
 }
 
 ##########
+# Is the IR region of a split file a "hairpin": does it start with the reverse
+# complement of sequence it also holds further on (or end with the reverse
+# complement of sequence it holds earlier)? Then it is two copies of a short
+# inverted repeat plus what lies between them, not one copy of an IR.
+sub ir_region_is_hairpin {
+	my ($split) = @_;
+	my ($id, %seq);
+	open my $in, "<", $split or return 0;
+	while(<$in>){
+		chomp;
+		if(/^>(\S+)/){ $id = $1; }
+		elsif(defined $id){ $seq{$id} .= uc $_; }
+	}
+	close $in;
+	my $END = 200;
+	for my $id (grep { /^ir_/ } keys %seq){
+		my $s = $seq{$id};
+		next if length $s < 4 * $END;
+		for my $tip (substr($s, 0, $END), substr($s, -$END)){
+			my $rc = reverse $tip; $rc =~ tr/ACGT/TGCA/;
+			return 1 if index($s, $rc) >= 0;
+		}
+	}
+	return 0;
+}
+
+##########
 sub orientate_plastome{
+
         
         my $current_afin = $_[0];
         my $name = $_[1];
@@ -2700,9 +3058,21 @@ sub orientate_plastome{
 
         run_cmd("$BLAST/makeblastdb -in $posgenes -dbtype nucl -out Angiosperm_Chloroplast_Genes", "makeblastdb");
 
+        # Regions shorter than --min_region_length are dropped when the contig is
+        # split into single-copy and IR regions. A plastome with a small
+        # single-copy region under that length (reduced plastomes: Viscaceae and
+        # other parasites) then never shows the two single-copy regions an
+        # orientation needs. Unless the user set the length, shorter minimums
+        # are tried after the default has found no split; the split must still
+        # be exactly two single-copy regions with the IR filling the space between.
+        my @min_lengths = ($min_region_length);
+        push @min_lengths, grep { $_ < $min_region_length } (5000, 2500) unless $min_region_given;
+        my $low_genes;      # best gene recovery among LSC/IR/SSC splits refused for it
+        for my $mrl (@min_lengths){
+        print $LOGFILE "\t\t\t\tNo LSC/IR/SSC split with regions of at least $min_region_length bp; trying a minimum region length of $mrl bp.\n" if $mrl != $min_region_length;
         for (my $i = 0; $i <=3; $i++){
 
-        	run_cmd("perl $FPBIN/sequence_based_ir_id.pl $current_afin $name $i $min_region_length", "sequence_based_ir_id.pl");
+        	run_cmd("perl $FPBIN/sequence_based_ir_id.pl $current_afin $name $i $mrl", "sequence_based_ir_id.pl");
         	my $split_fullname= $name ."_regions_split".$i.".fsa";
         	# Nothing left to split on (e.g. one contig with a single IR copy has no
         	# inverted repeat, so the whole contig is one SC and removing it leaves
@@ -2763,13 +3133,25 @@ sub orientate_plastome{
 				next;
 			}
 					
+			# The structure test above also passes a split that is not an IR at
+			# all: two copies of a short inverted repeat (clover plastomes hold
+			# pairs of 2-3 kb) with the single-copy sequence between them merged
+			# into one "IR" region. On clover contigs only the gene-recovery
+			# threshold below stopped such a split. One copy of a real IR does
+			# not start with the reverse complement of its own end.
+			if(&ir_region_is_hairpin($split_fullname)){
+				print $LOGFILE "\t\t\t\tSplit refused (minimum region length $mrl bp): its IR region starts and ends with the two copies of a short inverted repeat and holds single-copy sequence between them.\n";
+				next;
+			}
+
 			# cpgene_recovery runs the positional-gene BLAST itself (and writes
 			# the same <split>_positional_genes.blastn the orientation script reads).
 			my ($percent_recovered_genes, $contigs_db_genes) = &cpgene_recovery($split_fullname);
 			my %contigs_db_genes = %$contigs_db_genes;
 			$percent_recovered_genes=$percent_recovered_genes*100;
 
-			if($percent_recovered_genes > 75){
+			$low_genes = $percent_recovered_genes if $percent_recovered_genes <= $min_gene_recovery && (!defined $low_genes || $percent_recovered_genes > $low_genes);
+			if($percent_recovered_genes > $min_gene_recovery){
 					run_cmd("perl $FPBIN/orientate_plastome_v.2.0.pl $split_fullname $split_fullname\_positional_genes.blastn $name", "orientate_plastome_v.2.0.pl");
         			my $final_seq = $name ."_FULLCP.fsa";
         			($percent_recovered_genes, $contigs_db_genes) = &cpgene_recovery($final_seq);
@@ -2832,11 +3214,23 @@ sub orientate_plastome{
                     rename($final_seq, $path_to_final.$final_seq);
                     rename("Chloroplast_gene_composition_of_final_chloroplast_sequence.txt", $path_to_final."Chloroplast_gene_composition_of_final_contigs.txt");
                     rename($name."_CP_pieces.fsa", $path_to_final.$name."_CP_pieces.fsa");
+		    if($mrl != $min_region_length){
+		    	print $LOGFILE "\t\t\t\tPlastome oriented with a minimum region length of $mrl bp (one region is shorter than $min_region_length bp).\n";
+		    	print $SUMMARY "NOTE - a single-copy or IR region is shorter than $min_region_length bp; regions were identified with a minimum region length of $mrl bp.\n";
+		    }
 		    return; #bad form to have multiple exits but i haven't worked out the "correct" way yet
 			}
 		}
 
 
+        last if defined $low_genes;   # an LSC/IR/SSC split was found and refused for its genes; a shorter minimum cannot add genes
+        }
+        if(defined $low_genes){
+        	my $msg = sprintf("the contig splits into LSC, IR and SSC, but only %.1f%% of the angiosperm chloroplast genes are in it (more than %s%% required)", $low_genes, $min_gene_recovery);
+        	print $LOGFILE "\t\t\t\tPlastome not oriented: $msg. If the plastome is reduced (parasitic or mycoheterotrophic plants have lost many genes), rerun with --min_gene_recovery set below " . int($low_genes) . ".\n";
+        	# once per run: orientation is tried again after the IR rebuild and for every assembly attempt
+        	print $SUMMARY "NOTE - plastome not oriented: $msg; for a reduced plastome rerun with --min_gene_recovery set below " . int($low_genes) . ".\n" unless $gene_recovery_hint_given++;
+        }
 }
 ##########
 sub coverage_summary{
@@ -2844,6 +3238,21 @@ sub coverage_summary{
 
 	my %cplens;
 	my $cpsid;
+	if($_[0] =~ /CP_pieces/ && !-s $_[0]){
+		# A plastome finished without an IR has no pieces file: one average for the whole plastome.
+		my ($sum, $n) = (0, 0);
+		if(open my $covin, "<", $_[1].$name.".coverage_25kmer.txt"){
+			while(<$covin>){
+				my @tarray = split /\s+/;
+				next unless defined $tarray[2] && $tarray[2] =~ /^[\d.]+$/;
+				$sum += $tarray[2]; $n++;
+			}
+			close $covin;
+		}
+		printf $SUMMARY "Average Plastome Coverage:\t%s\n", $n ? $sum / $n : "NA";
+		print $SUMMARY "Per-region coverage: not computed (the plastome has no inverted repeat)\n";
+		return;
+	}
 	if($_[0] =~ /CP_pieces/){
 	open my $cppieces, "<", $_[0];
 	while(<$cppieces>){
@@ -3051,12 +3460,17 @@ Advanced options:
 	--user_bowtie		User supplied bowtie2 indices. If this option is used, bowtie_index is ignored.
 	--posgenes		User defined genes for identification of single copy/IR regions and orientation. Useful when major rearrangments are present in user plastomes.
 	--coverage_analysis 	Flag to run the coverage analysis of a final chloroplast assembly.
-	--min_region_length 	Minimum region length (passed on to sequence_based_ir_id.pl)
+	--min_region_length 	Minimum length of the LSC, IR and SSC when the plastome is split into regions. [default = 10000; if no split is found, 5000 and 2500 are tried unless this option is set]
+	--min_gene_recovery	Percent of the angiosperm chloroplast gene set that must be found before the plastome is oriented. Lower it for reduced plastomes (parasitic or mycoheterotrophic plants). [default = 75]
 	--spades_only_assembler	Run SPAdes without read error correction (the behaviour before 1.3.1). Error correction is on by default.
 	--min_length_trim	Minimum acceptable length for reads after trimming. [default = 140 for reads of 150 bp or longer, otherwise 90% of the read length]
 	--target_depth		Cap on plastid depth, estimated from a pilot mapping of the first reads; excess reads are not used. 0 disables. [default = 300]
 	--posgenes		FASTA of genes used for LSC/SSC/IR identification and orientation. [default = bundled angiosperm gene set]
 	--scaffold_reference	Reference plastome (FASTA) for RagTag scaffolding, overriding automatic selection.
+	--no_rescue		Keep only concordantly mapped read pairs. By default pairs with one mate mapped, or mapped but not concordantly, are also used, which lets the assembly cross sequence the reference lacks.
+	--no_ir			The plastome has no inverted repeat (clovers and other IR-lacking legumes, conifers). The plastome is built from the SPAdes contigs as one circle
+				that starts at the trnH-GUG upstream of psbA; afin and scaffolding run only if that fails. Without this flag a single contig
+				with no IR is closed into such a circle as a last fallback.
 
 =head1 DESCRIPTION
 

@@ -171,7 +171,7 @@ Provides information on the number of reads, reads mapped, assembly size, chloro
 For paired-end data, three trimmed read files will be made. Files ending in *trimmed_P1.fq and *trimmed_P2.fq are still paired-end.  The files ending in *trimmed_UP.fq is single-end. If only single end files are used, then only the *trimmed_UP.fq file will be found. Per-library fastp reports (JSON/HTML/log) are also written here.
 
 <h3>2_Bowtie_Mapping</h3>
-Fast-Plast created bowtie index files will be found in this directory. Reads that mapped to the bowtie index are in the files map_pair_hits.1.fq, map_pair_hits.2.fq, and map_hits.fq for paired-end and single-end respectively. The file name.sam is the standard bowtie2 mapping output but is not used.
+Fast-Plast created bowtie index files will be found in this directory. Reads that mapped to the bowtie index are in the files map_pair_hits.1.fq, map_pair_hits.2.fq, and map_hits.fq for paired-end and single-end respectively. The paired files hold the concordantly mapped pairs and, after them, the rescued pairs: pairs with one mate mapped and the other not, and pairs with both mates mapped but not concordantly (taken from name.sam). A mate that does not map lies in sequence the reference lacks, so without these pairs the assembly breaks wherever the sample differs from the reference by more than a read length, however deep the library is; `--no_rescue` leaves them out.
 
 <h3>3_Spades_Assembly</h3>
 The directory "spades_iter1" will contain the SPAdes assembly and standard SPAdes output files.
@@ -192,6 +192,15 @@ If more than one contig is found in the afin assembly and paired-end reads were 
 
 <h3>5_Plastome_Finishing</h3>
 If a single contig was found through either contig assembly or scaffolding, this directory will be created to contain files associated with identification of the large single copy, small single copy, and inverted repeats. If these are not present, this will be the last step of the pipeline and results of the single (unorientated) contig from the assembly steps will be found in Final_Assembly.
+
+<h4>Plastomes without an inverted repeat</h4>
+Plastomes of clovers and the other IR-lacking legumes (*Trifolium*, *Medicago*, *Pisum*, *Cicer*), of conifers and of a few other lineages have no inverted repeat, so there is no LSC, IR and SSC to find. `--no_ir` finishes them with `bin/irless_closure.pl` as one circle that starts at the first base of the trnH-GUG upstream of psbA (the start of the LSC in plastomes that have an IR).
+
+With `--no_ir` the plastome is first built from the SPAdes contigs alone, before afin is run. Clover plastomes hold dispersed repeats of 0.5-3 kb, longer than a read pair: SPAdes returns each repeat once, as its own contig, and afin cannot leave one (two ways out, equally covered), so the afin and RagTag steps tend to give redundant or unordered contigs. The SPAdes contigs overlap each other by k bases and form a small graph. The single-copy contigs are fixed in place and joined through the repeats between them, and every circle that passes through each single-copy contig once is found. A repeat present twice allows more than one (the stretch between two inverted copies can lie either way round); the one that follows the reference (`--scaffold_reference`) is used, and the note says when none does. If the SPAdes graph has dead ends (in clovers, a tandem array of ~110 bp units that SPAdes does not cross), the contigs give a line; afin extends its two ends and the circle is closed where they overlap. Only if this does not give a circle are afin and scaffolding run as usual, and the single contig they give is closed the same way: its ends overlap, or a walk through the SPAdes contigs joins them, and N gaps left by scaffolding are filled by such walks.
+
+The note in the progress log, the summary file and `<name>_irless_closure.txt` says how the circle was built or closed, which arrangement was chosen, which tRNA it starts at and the longest inverted repeat it holds. There is no `*_CP_pieces.fsa`, and the coverage summary gives one average for the whole plastome. A join inside a tandem repeat is reported as such: the number of repeat units there cannot be settled with short reads.
+
+Without `--no_ir` the closure of the single afin contig is tried only as a last fallback, after no IR has been found and the single-IR-copy rebuild has not applied, and a circle holding an inverted repeat longer than 5 kb is refused. Use a reference of the same species for `--user_bowtie` and `--scaffold_reference` where one exists: clover plastomes are rearranged between species.
 
 <h3>Final_Assembly</h3>
 The final assembly will be found in this directory. If the pipeline was able to fully assemble and orientate the plastome, the files *_CP_pieces.fsa (plastome split into LSC, SSC, and IR), *_FULLCP.fsa (final assembly), and Chloroplast_gene_composition_of_final_contigs.txt (all chloroplast genes found in final assembly) will be present. The file Chloroplast_gene_composition_of_final_contigs.txt will always be made for the final assembly regardless of where Fast-Plast stops.
@@ -294,12 +303,29 @@ Definitions:
 					Jellyfish dumps, and Jellyfish kmer files. The "deep" option will remove all directories except for the 
 					Final Assembly and Coverage Analysis directories. All files in the "light" option will also be removed. 
 					Clean will only be invoked if a fully successful assembly is made. 
+		--no_rescue		Keep only concordantly mapped read pairs. By default pairs with one mate mapped, or mapped but not 
+					concordantly, are also used, which lets the assembly cross sequence the reference lacks.
+		--min_region_length	Minimum length of the LSC, IR and SSC when the plastome is split into regions. [default = 10000; if no 
+					split is found, 5000 and 2500 are tried unless this option is set]
+		--min_gene_recovery	Percent of the angiosperm chloroplast gene set that must be found before the plastome is oriented. 
+					Lower it for reduced plastomes (parasitic or mycoheterotrophic plants). [default = 75]
+		--no_ir			The plastome has no inverted repeat (clovers and other IR-lacking legumes, conifers). The plastome is built 
+					from the SPAdes contigs as one circle that starts at the trnH-GUG upstream of psbA; afin and scaffolding run 
+					only if that fails. Without this flag a single contig with no IR is closed into such a circle as a last fallback.
 		--posgenes		User defined genes for identification of single copy/IR regions and orientation. Useful when major 
 					rearrangments are present in user plastomes. This is a fairly advanced option; please contact if you are interested
 					in using it.
 
 
 <h1 id="changelog">Changelog</h1>
+
+* Unreleased <br>
+    --Plastomes without an inverted repeat: new `--no_ir` and `bin/irless_closure.pl`. The plastome is built from the SPAdes contigs (single-copy contigs joined through the repeats between them, in the order the reference gives; afin extends the ends where the SPAdes graph has dead ends) and started at the trnH-GUG upstream of psbA. If that fails, the single afin contig is closed into a circle instead (its ends overlap, or a walk through the SPAdes contigs joins them; N gaps are filled the same way). Without `--no_ir` this closure is a last fallback when no IR is found, and a circle with an inverted repeat over 5 kb is refused. <br>
+    --The coverage summary no longer divides by zero when there is no `*_CP_pieces.fsa`. <br>
+    --Read recruitment keeps pairs that bowtie2 does not report as concordant but that have a mate on the reference: one mate mapped and the other not, or both mapped but not concordantly. Only concordant pairs were kept before, so coverage fell to zero within a read length of any sequence the reference lacks and the assembly broke there at any depth. `--no_rescue` restores the old behaviour. <br>
+    --Single-IR-copy rebuild (`bin/coverage_ir_expand.pl`): the IR is placed from the contig's own ends when they run on into the other IR copy, and from the coverage step only otherwise; the coverage step misplaced the IR when part of it was covered at single-copy depth. The junction-read requirement now follows the depth of the single-copy sequence beside the junction when that is below the contig median. <br>
+    --Orientation: when no LSC/IR/SSC split is found with the default `--min_region_length` of 10000, 5000 and 2500 are tried (unless the option was set), so a plastome with a small single-copy region under 10 kb is oriented. A split whose IR region is two copies of a short inverted repeat with single-copy sequence between them is now refused; on clover contigs such a split passed the structure test and only the gene-recovery threshold stopped it. New `--min_gene_recovery` (default 75, the value that was fixed before) for reduced plastomes; when a split is refused for its gene content the log and summary now say so and name the option. <br>
+    --Tested on three *Phoradendron leucarpum* libraries (Viscaceae; 129.8 kb, SSC 9.9 kb, about 60% of the angiosperm gene set) with only *Viscum*, *Korthalsella* and other Santalales plastomes as the reference: 1.3.6 left two gaps and no oriented plastome in each; all three now finish in one run with `--min_gene_recovery 50`, and 14 further libraries of the same sequencing run finish with one of those plastomes added to the reference (17 of 17, 129.7-129.8 kb, no gaps, coverage check clean). <br>
 
 * 20-November-2026 Fast-Plast v.1.3.6 <br>
     --Fixes a v1.3.5 regression: the single-IR-copy rebuild ran on every one-contig assembly, including contigs the normal orientation step already finishes, and on some it left part of the IR in a single-copy region (plastomes ~2.4 kb short with a ~24.2 kb IR; 6 of 48 Hosta/Agavoideae libraries). Use v1.3.6, not v1.3.5. <br>
