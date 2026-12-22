@@ -14,6 +14,18 @@ use warnings;
 #                           <contig.fa> is then the fallback and may be "none"
 #   ref=<reference.fa>      reference plastome, used to choose between circles
 #                           that differ in the order of the single-copy contigs
+#   reads=<fq>[,<fq>...]    reads of the same library. SPAdes sometimes writes
+#                           neighbouring contigs with no overlap at all (seen at
+#                           the ends of an IR contig); with reads given, a contig
+#                           whose end overlaps no other may be joined straight on
+#                           to one whose start at least 3 reads run
+#                           across to from it.
+#   fill_only=1             only fill the N runs (step 1 below) and write the
+#                           contig with them filled; no closing, no new start,
+#                           no IR test. For plastomes that have an IR, where
+#                           scaffolding left Ns between contigs that abut,
+#                           overlap, or are joined through the SPAdes graph.
+#                           Exit 0 when at least one gap was filled.
 # Exit 0 = closed (out.fa written), 2 = not closed (no output). The first line
 # of report.txt starts APPLIED or NOT_APPLIED, followed by a tab and a note.
 #
@@ -68,6 +80,8 @@ my $ANCHOR_SLIDE = 300;    # an anchor may sit this far in from a gap edge or co
 my $ANCHOR_CHECK = 150;    # bases compared around an anchor
 my $MAX_WALK     = 30000;  # longest stretch a walk may add
 my $MAX_DEPTH    = 12;     # most SPAdes contigs in one walk
+my $RB_SLIDE     = 100;    # read bridge: anchors may sit this far back from a gap edge
+my $MIN_ABUT     = 3;      # reads that must run across a join of two contigs that do not overlap
 my $MAX_STEPS    = 5000;   # walk extensions tried per gap
 my $MAX_JOIN     = 400;    # longest overlap between two SPAdes contigs
 my $MAX_INDEX    = 3_000_000;  # SPAdes bases indexed (largest contigs first)
@@ -162,6 +176,94 @@ if($opt{spades} && -s $opt{spades}){
 }
 sub places { my ($k) = @_; return map { [split /,/] } split / /, ($kidx{$k} // ""); }
 
+# ---- gaps bridged by single reads (reads=) ---------------------------------
+# A short gap (a few bases RagTag padded to 100 N, or a stretch SPAdes also
+# broke at) is spanned by reads that hold the sequence on both sides of it.
+# %read_fill: "left K-mer|right K-mer" -> { fill => reads }.
+my (%read_fill, @gap_anchor);
+if($opt{reads} && $seq =~ /N/){
+	while($seq =~ /N+/g){
+		my ($a, $b) = ($-[0], $+[0]);
+		my $l0 = $a - 3000; $l0 = 0 if $l0 < 0;
+		my $left = substr($seq, $l0, $a - $l0); $left =~ s/^.*N//;
+		my $right = substr($seq, $b, 3000); $right =~ s/N.*$//;
+		next if length($left) < $RB_SLIDE + $K || length($right) < $RB_SLIDE + $K;
+		# anchors stepped back from the gap edges: afin's last bases before a
+		# gap are often wrong, and an anchor on them is in no read
+		my @la = map { substr($left, length($left) - $K - $_, $K) } grep { $_ % 5 == 0 } 0 .. $RB_SLIDE;
+		my @ra = map { substr($right, $_, $K) } grep { $_ % 5 == 0 } 0 .. $RB_SLIDE;
+		push @gap_anchor, { key => substr($left, -$K) . "|" . substr($right, 0, $K), la => \@la, ra => \@ra,
+			lw => substr($left, -$RB_SLIDE), rw => substr($right, 0, $RB_SLIDE) };
+	}
+}
+# ---- joins without overlap, from the reads (reads=) -------------------------
+# %abut: node id -> [[id2, reads], ...] for contigs whose end overlaps no other
+# contig but runs straight on, in the reads, into the start of id2.
+my %abut;
+if($opt{reads} && ($have_graph || @gap_anchor)){
+	my %dead;
+	for my $id ($have_graph ? (0 .. $#node) : ()){
+		my $cur = $node[$id]; my $cl = length $cur;
+		my $has = 0;
+		for my $pl (places(substr($cur, $cl - $K))){
+			my ($id2, $pos2) = @$pl;
+			next if $id2 == $id;
+			my $ov = $pos2 + $K;
+			next if $ov > $MAX_JOIN || $ov >= length $node[$id2];
+			my $cmp = $ov < $cl ? $ov : $cl;
+			if(substr($cur, $cl - $cmp) eq substr($node[$id2], $ov - $cmp, $cmp)){ $has = 1; last; }
+		}
+		$dead{$id} = 1 unless $has;
+	}
+	my $h = int($K / 2);
+	my %jk;                    # junction K-mer -> [id, id2]
+	for my $id (keys %dead){
+		my $tail = substr($node[$id], -$h);
+		for my $id2 (0 .. $#node){
+			next if $id2 == $id || ($id2 ^ 1) == $id;     # itself, or its own reverse (a hairpin)
+			my $k = $tail . substr($node[$id2], 0, $K - $h);
+			push @{ $jk{$k} }, [$id, $id2];
+		}
+	}
+	my %sup;
+	for my $fq (split /,/, $opt{reads}){
+		open my $f, "<", $fq or next;
+		while(<$f>){
+			my $r = <$f>; <$f>; <$f>;
+			last unless defined $r;
+			chomp $r; $r = uc $r;
+			for my $x ($r, revcomp($r)){
+				for my $ga (@gap_anchor){
+					# the anchor nearest each gap edge that this read holds
+					my ($ol, $i, $or, $j);
+					for my $o (0 .. $#{ $ga->{la} }){ my $p = index($x, $ga->{la}[$o]); if($p >= 0){ ($ol, $i) = ($o * 5, $p); last; } }
+					next unless defined $i;
+					for my $o (0 .. $#{ $ga->{ra} }){ my $p = index($x, $ga->{ra}[$o], $i + 1); if($p >= 0){ ($or, $j) = ($o * 5, $p); last; } }
+					next unless defined $j && $j >= $i + $K;
+					# the join written the same way whichever anchors the read
+					# held: the last $RB_SLIDE bases left of the gap, to the
+					# first $RB_SLIDE right of it
+					my $join = substr($ga->{lw}, 0, $RB_SLIDE - $ol) . substr($x, $i + $K, $j - $i - $K) . substr($ga->{rw}, $or);
+					$read_fill{ $ga->{key} }{$join}++;
+				}
+				next unless %jk;
+				for(my $i = 0; $i + $K <= length $x; $i++){
+					my $k = substr($x, $i, $K);
+					$sup{$k}++ if $jk{$k};
+				}
+			}
+		}
+		close $f;
+	}
+	for my $k (keys %sup){
+		# a read gives the junction once in each direction, and the two
+		# directions are separate entries (A end -> B start, rc B -> rc A)
+		next if $sup{$k} < $MIN_ABUT;
+		push @{ $abut{$_->[0]} }, [$_->[1], $sup{$k}] for @{ $jk{$k} };
+	}
+	if($ENV{IRLESS_DEBUG}){ print STDERR scalar(keys %dead), " dead-end contig ends; read-supported joins without overlap: ", join(" ", map { my $a = $_; map { "$a>$_->[0]($_->[1])" } @{ $abut{$a} } } sort { $a <=> $b } keys %abut), "\n"; }
+}
+
 # A walk from the end of $left to the start of $right. Returns
 # (status, trimL, bridge, trimR, note): the join is
 #   left minus its last trimL bases + bridge + right minus its first trimR bases.
@@ -184,6 +286,18 @@ sub bridge {
 				push @cand, [-$ov - $off, $ov, "", $off, "the two sides overlap by $ov bp"];
 			}
 			$p = index($left, $h, $p + 1);
+		}
+	}
+	# a fill read straight off single reads that span the gap
+	if(%read_fill && $ll >= $K && $rl >= $K){
+		my $fills = $read_fill{substr($left, -$K) . "|" . substr($right, 0, $K)};
+		if($fills && $ll >= $RB_SLIDE && $rl >= $RB_SLIDE){
+			my @f = sort { $fills->{$b} <=> $fills->{$a} || $a cmp $b } keys %$fills;
+			my ($n1, $n2) = ($fills->{$f[0]}, @f > 1 ? $fills->{$f[1]} : 0);
+			if($n1 >= $MIN_ABUT && $n2 < $n1 / 2){
+				my $net = length($f[0]) - 2 * $RB_SLIDE;
+				push @cand, [$net, $RB_SLIDE, $f[0], $RB_SLIDE, sprintf("%d bp from %d spanning read%s", $net, $n1, $n1 == 1 ? "" : "s"), $n1];
+			}
 		}
 	}
 	WALK: {
@@ -250,6 +364,12 @@ sub bridge {
 			my $c2 = $ncov[$id2] // 0;
 			push @queue, { id => $id2, start => $ov, acc => $acc, depth => $it->{depth} + 1, used => { %{ $it->{used} }, $id2 => 1 }, cov => $c2 < $it->{cov} ? $c2 : $it->{cov} };
 		}
+		for my $j (@{ $abut{$it->{id}} || [] }){
+			my ($id2) = @$j;
+			next if $it->{used}{$id2};
+			my $c2 = $ncov[$id2] // 0;
+			push @queue, { id => $id2, start => 0, acc => $acc, depth => $it->{depth} + 1, used => { %{ $it->{used} }, $id2 => 1 }, cov => $c2 < $it->{cov} ? $c2 : $it->{cov} };
+		}
 	}
 	for my $b (keys %found){
 		push @cand, [length($b) - $trimL - $trimR, $trimL, $b, $trimR,
@@ -257,6 +377,23 @@ sub bridge {
 	}
 	}
 	return ('none', 0, "", 0, $have_graph ? "no walk through the SPAdes contigs joins the two sides" : "the two sides do not overlap and there are no SPAdes contigs to walk through") unless @cand;
+	# the same join found more than one way (an overlap, a walk, spanning
+	# reads) is one candidate: compare what each makes of the two sides
+	{
+		my (%seen, @u);
+		for my $c (@cand){
+			my $joined = substr($left, 0, $ll - $c->[1]) . $c->[2] . substr($right, $c->[3]);
+			if(exists $seen{$joined}){
+				my $k = $u[$seen{$joined}];
+				$k->[4] .= "; also $c->[4]" unless index($k->[4], $c->[4]) >= 0;
+				$k->[5] = $c->[5] if defined $c->[5] && (!defined $k->[5] || $c->[5] > $k->[5]);
+				next;
+			}
+			$seen{$joined} = scalar @u;
+			push @u, $c;
+		}
+		@cand = @u;
+	}
 	# With an expected gap size (the N run RagTag sized from the reference) the
 	# join closest to it wins; without one, an overlap of the two sides, then
 	# the shortest walk. Two different joins that fit about equally well are
@@ -278,6 +415,31 @@ sub bridge {
 			@cand[0, 1] = @cand[1, 0] if $cand[1][5] > $cand[0][5];
 			$cand[0][4] .= sprintf(" (a second walk of %d bp, through less well covered contigs, was not used: a variant among the reads)", length $cand[1][2]);
 			$close = 0;
+		}
+		# two walks that differ only by one stretch lying either way round are the
+		# two forms of a single-copy region between inverted repeats (the SSC
+		# flip-flop of a plastome with an IR): the same plastome, so take one,
+		# the same one every time (orientation fixes the SSC direction later)
+		if($close && $cand[0][0] == $cand[1][0] && length($cand[0][2]) == length($cand[1][2]) && $cand[0][2] ne $cand[1][2]){
+			my ($b0, $b1) = ($cand[0][2], $cand[1][2]);
+			my $p = 0; $p++ while $p < length($b0) && substr($b0, $p, 1) eq substr($b1, $p, 1);
+			my $q = 0; $q++ while $q < length($b0) - $p && substr($b0, -1 - $q, 1) eq substr($b1, -1 - $q, 1);
+			my ($m0, $m1) = (substr($b0, $p, length($b0) - $p - $q), substr($b1, $p, length($b1) - $p - $q));
+			# the flipped stretch may reach into the repeat ends it sits between
+			my $flip = length($m0) >= 200 && same_frac($m1, revcomp($m0)) >= $MIN_IDENT;
+			unless($flip){
+				for my $ext (1 .. 3000){
+					last if $p - $ext < 0 || $q - $ext < 0 || $ext > $p || $ext > $q;
+					my $a0 = substr($b0, $p - $ext, length($b0) - $p - $q + 2 * $ext);
+					my $a1 = substr($b1, $p - $ext, length($b1) - $p - $q + 2 * $ext);
+					if($a1 eq revcomp($a0)){ $flip = 1; last; }
+				}
+			}
+			if($flip){
+				@cand[0, 1] = @cand[1, 0] if $cand[1][2] lt $cand[0][2];
+				$cand[0][4] .= sprintf(" (a %d bp stretch fits either way round, as a single-copy region between inverted repeats does; one form taken)", length $m0);
+				$close = 0;
+			}
 		}
 		if($close && ($cand[0][2] ne $cand[1][2] || $cand[0][0] != $cand[1][0])){
 			return ('ambiguous', 0, "", 0, sprintf("%d different joins fit about equally well (%d and %d bp net)", scalar(@cand), $cand[0][0], $cand[1][0]));
@@ -516,6 +678,17 @@ for my $g (reverse @gaps){
 $gap_note = @gaps ? sprintf("; %d of %d N gap%s filled from the SPAdes contigs", $filled, scalar(@gaps), @gaps == 1 ? "" : "s") : "";
 $gap_note .= " (" . join("; ", @gap_notes) . ")" if @gap_notes;
 $n = length $seq;
+
+if($opt{fill_only}){
+	my $note = @gaps ? sprintf("%d of %d N gap%s filled", $filled, scalar(@gaps), @gaps == 1 ? "" : "s") : "no N gaps";
+	$note .= " (" . join("; ", @gap_notes) . ")" if @gap_notes;
+	finish(0, $note) unless $filled;
+	open my $fo, ">", $out_fa or finish(0, "cannot write $out_fa");
+	print $fo ">$name\n";
+	print $fo substr($seq, $_ * 80, 80), "\n" for 0 .. int((length($seq) - 1) / 80);
+	close $fo;
+	finish(1, "$note; " . (length($seq) - $input_len >= 0 ? "+" : "") . (length($seq) - $input_len) . " bp");
+}
 
 # ---- 2. close the circle -----------------------------------------------------
 {

@@ -163,6 +163,12 @@ my $no_rescue;
 # Longest inverted repeat a plastome may hold and still be finished as IR-less
 # when --no_ir was not given (clover plastomes hold inverted repeats of 2-3 kb).
 my $IRLESS_MAX_IR = 5000;
+# Set by rebuild_single_ir_copy when the reads show an IR-sized stretch at
+# about twice the single-copy depth, joined to the single-copy sequence by
+# junction reads: the contig is a plastome with a normal IR, whether or not
+# the rebuild could be finished. The shorter-region orientation fallback (for
+# reduced plastomes) is then not tried: there it takes a small repeat for the IR.
+my $single_ir_seen = 0;
 GetOptions('help|?' => \$help,'version' => \$version, "1=s" => \$paired_end1, "2=s" => \$paired_end2, "single=s" => \$single_end, "bowtie_index=s" => \$bowtie_index, "user_bowtie=s" => \$user_bowtie, "name=s" => \$name, "clean=s" => \$clean, 'coverage_analysis' => \$coverage_check, 'skip=s' => \$skip, 'posgenes|positional_genes=s' => \$posgenes, "threads=i" => \$threads, "min_coverage=i" => \$min_coverage, "adapters=s" => \$adapters, "subsample=i" => \$subsample, "target_depth=i" => \$target_depth, "only_coverage=s" => \$cov_only, "min_region_length=i" => \$min_region_length, "min_gene_recovery=f" => \$min_gene_recovery, "min_length_trim=i" => \$min_length_trim, "min_filter_spades=i" => \$min_filter_spades, "spades_only_assembler" => \$spades_only_assembler, "scaffold_reference=s" => \$scaffold_reference, "no_ir|irless" => \$no_ir, "no_rescue" => \$no_rescue)  or pod2usage( { -message => "ERROR: Invalid parameter." } );
 # Whether the user set --min_region_length: if not, orientation may retry with a
 # shorter minimum when no LSC/IR/SSC split is found (see orientate_plastome).
@@ -1142,6 +1148,7 @@ for my $attempt ($irless_done ? () : (1..$max_attempts)){
 		print $LOGFILE "$current_runtime\tAssembly attempt $attempt of $max_attempts: contigs rotated so that " . substr($rotated[0][0],1) . " leads.\n";
 	}
 	chdir("$attempt_run_dir/4_Afin_Assembly");
+	$single_ir_seen = 0;
 	my $summary_buffer = "";
 	open my $attempt_summary, ">", \$summary_buffer;
 	$SUMMARY = $attempt_summary;
@@ -1312,7 +1319,10 @@ if($no_ir){
 	&close_irless_plastome("../4_Afin_Assembly/".$current_afin, "../Final_Assembly/", 1);
 }
 else{
-	&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/"); 
+	# Ns RagTag left between contigs that abut or overlap block the IR
+	# rebuild below and stay in the plastome; fill them first.
+	&fill_n_gaps("../4_Afin_Assembly/".$current_afin, "../3_Spades_Assembly/spades_iter1/contigs.fasta", "../2_Bowtie_Mapping/map_*");
+	&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/", 'standard'); 
 	# Fallback only: if orientation found no IR and the assembly is one contig, it may
 	# carry a single IR copy (see rebuild_single_ir_copy); rebuild the second copy
 	# and orient again. Assemblies that orient as they are never reach this.
@@ -1320,7 +1330,17 @@ else{
 		chdir("../4_Afin_Assembly");
 		my $rebuilt = &rebuild_single_ir_copy($current_afin);
 		chdir("../5_Plastome_Finishing");
-		&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/") if $rebuilt;
+		&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/", 'rebuilt') if $rebuilt;
+	}
+	# Then shorter minimum region lengths (reduced plastomes with a small SC),
+	# unless the reads have shown a normal-sized IR in this contig.
+	unless(-s "../Final_Assembly/${name}_FULLCP.fsa"){
+		if($single_ir_seen){
+			print $LOGFILE "\t\t\t\tShorter minimum region lengths not tried: the reads show an IR-sized repeat at twice the single-copy depth that could not be rebuilt, so a shorter split would take a small repeat for the IR.\n";
+		}
+		else{
+			&orientate_plastome("../4_Afin_Assembly/".$current_afin, $name, "../Final_Assembly/", 'reduced');
+		}
 	}
 	# Last fallback: one contig with no IR at all may be a plastome that has none
 	# (clovers and other IR-lacking legumes, conifers). It is accepted only if the
@@ -1405,6 +1425,9 @@ unless($attempt_result{$kept_attempt}{ok}){
 }
 $current_runtime = localtime();
 print $LOGFILE "$current_runtime\tAssembly finished. Check Final_Assembly directory for chloroplast assembly and accessory files.\n";
+# Gaps can also first appear in orientation (or in an attempt that was kept
+# over a gap-free but shorter one); try once more on the finished plastome.
+&fill_n_gaps("Final_Assembly/${name}_FULLCP.fsa", "3_Spades_Assembly/spades_iter1/contigs.fasta", "2_Bowtie_Mapping/map_*") if -s "Final_Assembly/${name}_FULLCP.fsa";
 flag_n_bases("Final_Assembly/${name}_FULLCP.fsa") if -s "Final_Assembly/${name}_FULLCP.fsa";
 
 ########## Start Coverage Analysis ##########
@@ -1498,9 +1521,12 @@ else{
 	$current_afin=&afin_wrap($lc_remove_contigs);
 
 	if(-s "../Final_Assembly/${name}_CP_pieces.fsa"){
-		&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/"); 
+		&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/", 'standard'); 
 		if(!-s "../Final_Assembly_Fixed_Low_Coverage/${name}_FULLCP.fsa" && &rebuild_single_ir_copy($current_afin)){
-			&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/");
+			&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/", 'rebuilt');
+		}
+		unless(-s "../Final_Assembly_Fixed_Low_Coverage/${name}_FULLCP.fsa" || $single_ir_seen){
+			&orientate_plastome($current_afin, $name, "../Final_Assembly_Fixed_Low_Coverage/", 'reduced');
 		}
 	}
 	else{
@@ -1765,6 +1791,43 @@ sub flag_n_bases {
         print $LOGFILE "\t\t\t\t$msg\n";
         print $SUMMARY "$msg\n";
         warn "Fast-Plast: $msg\n";
+}
+
+##########
+
+# Fill the N runs of a one-record FASTA in place with bin/irless_closure.pl
+# (fill_only=1): a gap whose two sides overlap or abut is spliced shut, others
+# are bridged by a walk through the SPAdes contigs. RagTag writes 100 N
+# wherever it joins two contigs, including contigs that already touch, and
+# such a gap then blocks the single-IR-copy rebuild and leaves Ns in an
+# otherwise complete plastome. A gap with no walk, or with two that fit about
+# equally well, is left as it is. The original is kept as <fasta>.before_gapfill.
+# Returns 1 when at least one gap was filled.
+sub fill_n_gaps {
+	my ($fasta, $spades_contigs, $reads_glob) = @_;
+	return 0 unless -s $fasta && count_n_runs($fasta) && &count_contigs($fasta) == 1;
+	my $spades = ($spades_contigs && -s $spades_contigs) ? " spades=$spades_contigs" : "";
+	# reads let the walk join SPAdes contigs written with no overlap
+	my @reads = $reads_glob ? grep { -s } glob($reads_glob) : ();
+	$spades .= " reads=" . join(",", @reads) if $spades && @reads;
+	my $out = "$fasta.gapfilled";
+	my $rep = "$fasta.gapfill.txt";
+	unlink($out);
+	my $cmd = "perl $FPBIN/irless_closure.pl $fasta $out $rep $name fill_only=1$spades";
+	print $LOGFILE "\t\t\t\tRunning: $cmd\n";
+	my $rc = system($cmd);
+	my $note = "";
+	if(open my $r, "<", $rep){ $note = <$r> // ""; chomp $note; close $r; }
+	$note =~ s/^(NOT_)?APPLIED\t//;
+	unless($rc == 0 && -s $out){
+		print $LOGFILE "\t\t\t\tN gaps not filled: $note.\n";
+		return 0;
+	}
+	rename($fasta, "$fasta.before_gapfill");
+	rename($out, $fasta);
+	unlink("$fasta.fai");
+	print $LOGFILE "\t\t\t\tN gaps filled: $note.\n";
+	return 1;
 }
 
 ##########
@@ -2404,6 +2467,25 @@ sub rebuild_single_ir_copy {
 	if(open my $r, "<", $rep){ $note = <$r> // ""; chomp $note; close $r; }
 	$note =~ s/^(NOT_)?APPLIED\t//;
 	$current_runtime = localtime();
+	$single_ir_seen = 1 if ($rc == 0 || ($rc >> 8) == 3) && -s $out;
+	if(($rc >> 8) == 3 && -s $out){
+		# The contig ends in the IR and the second single-copy region is
+		# missing (a short SSC, e.g. an IR expanded over most of it): the
+		# rebuild holds 100 N in its place. Keep it only if the walk through
+		# the SPAdes contigs fills that gap.
+		print $LOGFILE "\t\t\t\tSingle IR copy at the contig end, second single-copy region missing ($note); filling it from the SPAdes contigs.\n";
+		my $runs_before = count_n_runs($contigs) // 0;
+		if(&fill_n_gaps($out, "../3_Spades_Assembly/spades_iter1/contigs.fasta", "../2_Bowtie_Mapping/map_*") && (count_n_runs($out) // 0) <= $runs_before){
+			$note .= "; second single-copy region filled from the SPAdes contigs";
+			$rc = 0;
+		}
+		else{
+			print $LOGFILE "\t\t\t\tSingle-IR-copy rebuild not applied: the second single-copy region could not be filled.\n";
+			return 0;
+		}
+	}
+	# a gap the contig already held is carried into the rebuild; try it again
+	&fill_n_gaps($out, "../3_Spades_Assembly/spades_iter1/contigs.fasta", "../2_Bowtie_Mapping/map_*") if $rc == 0 && -s $out && count_n_runs($out);
 	if($rc == 0 && -s $out){
 		print $LOGFILE "$current_runtime\tOne contig with a single IR copy: second IR copy rebuilt from read coverage and junction reads ($note).\n";
 		print $SUMMARY "NOTE - one-contig assembly with a single IR copy; second IR copy rebuilt from reads: $note\n";
@@ -3055,6 +3137,9 @@ sub orientate_plastome{
         my $current_afin = $_[0];
         my $name = $_[1];
         my $path_to_final = $_[2];
+        # 'standard': only --min_region_length; 'reduced': only the shorter
+        # fallback minimums; undef: both, in that order.
+        my $which_mins = $_[3];
 
         run_cmd("$BLAST/makeblastdb -in $posgenes -dbtype nucl -out Angiosperm_Chloroplast_Genes", "makeblastdb");
 
@@ -3067,6 +3152,23 @@ sub orientate_plastome{
         # be exactly two single-copy regions with the IR filling the space between.
         my @min_lengths = ($min_region_length);
         push @min_lengths, grep { $_ < $min_region_length } (5000, 2500) unless $min_region_given;
+        # A one-contig assembly with a single IR copy has no split at the
+        # default length either, and at a shorter one a small repeat can pass
+        # for the IR (e.g. a ~7 kb "IR" with an oversized "SSC"). The caller
+        # therefore tries the standard length, then the single-IR-copy rebuild,
+        # and only then the shorter minimums.
+        if(defined $which_mins){
+        	if($which_mins eq 'rebuilt'){
+        		# the second IR copy was just rebuilt, its ends placed by junction
+        		# reads: a short single-copy region beside it is real (an IR
+        		# expanded over most of the SSC leaves 1-2 kb)
+        		push @min_lengths, 1000 unless $min_region_given || grep { $_ == 1000 } @min_lengths;
+        	}
+        	else{
+        		@min_lengths = $which_mins eq 'standard' ? ($min_region_length) : @min_lengths[1 .. $#min_lengths];
+        	}
+        	return unless @min_lengths;
+        }
         my $low_genes;      # best gene recovery among LSC/IR/SSC splits refused for it
         for my $mrl (@min_lengths){
         print $LOGFILE "\t\t\t\tNo LSC/IR/SSC split with regions of at least $min_region_length bp; trying a minimum region length of $mrl bp.\n" if $mrl != $min_region_length;
